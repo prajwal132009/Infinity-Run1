@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>3D Runner — Working Demo</title>
+<style>
+  html,body{height:100%;margin:0;background:#071426;font-family:Arial,Helvetica,sans-serif;color:#e6f3ff}
+  #ui{position:absolute;left:12px;top:12px;z-index:40}
+  .panel{background:rgba(255,255,255,0.03);padding:10px;border-radius:8px;margin-bottom:8px}
+  #chars label{display:inline-block;padding:6px 8px;border-radius:6px;margin:4px 4px;background:transparent;cursor:pointer}
+  #chars label.selected{background:rgba(255,255,255,0.06)}
+  #startBtn{margin-left:6px;padding:8px 10px;border-radius:6px;border:none;background:#6ee7b7;color:#042018;cursor:pointer}
+  #hud{position:absolute;right:12px;top:12px;z-index:40;padding:10px;border-radius:8px;background:rgba(0,0,0,0.22)}
+  #canvasWrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+  #gameOver{position:absolute;left:50%;top:40%;transform:translate(-50%,-40%);z-index:50;display:none;text-align:center}
+  button.small{padding:6px 8px;border-radius:6px;border:none;background:#ffd166;cursor:pointer}
+  .hint{font-size:13px;color:#bcd9ff}
+  @media (max-width:720px){#ui{left:8px;top:8px}}
+</style>
+</head>
+<body>
+  <div id="ui">
+    <div class="panel">
+      <div class="hint">Choose character:</div>
+      <div id="chars"></div>
+      <div style="margin-top:8px">
+        <button id="startBtn">Start Game</button>
+        <button id="resetBtn" class="small" style="margin-left:6px">Reset</button>
+      </div>
+      <div class="hint" style="margin-top:6px">Controls: ← → to change lane, ↑ or Space to jump. On mobile: swipe left/right/up.</div>
+    </div>
+  </div>
+
+  <div id="hud" class="panel">
+    <div>Score: <b id="score">0</b></div>
+    <div>Coins: <b id="coins">0</b></div>
+    <div>Speed: <b id="speed">1.0x</b></div>
+  </div>
+
+  <div id="canvasWrap"></div>
+
+  <div id="gameOver" class="panel">
+    <h2 style="margin:6px 0;color:#fff">Game Over</h2>
+    <div id="finalText" class="hint" style="margin-bottom:8px"></div>
+    <button id="playAgain" class="small">Play Again</button>
+  </div>
+
+  <!-- Three.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r152/three.min.js"></script>
+
+<script>
+/* Lightweight working 3D runner demo
+   - Character selection then Start runs the game
+   - Coins spawn and are collected
+   - Desktop (arrow keys) and mobile (swipe/tap) supported
+*/
+
+// --- character list (names you requested) ---
+const CHAR_NAMES = ['Pranav','Prajwal','Charan','Pandu','Varshini','Lekha','Harshit','Vicky','Siri','Kavya','Neha'];
+
+// UI refs
+const charsDiv = document.getElementById('chars');
+const startBtn = document.getElementById('startBtn');
+const resetBtn = document.getElementById('resetBtn');
+const scoreEl = document.getElementById('score');
+const coinsEl = document.getElementById('coins');
+const speedEl = document.getElementById('speed');
+const canvasWrap = document.getElementById('canvasWrap');
+const gameOverDiv = document.getElementById('gameOver');
+const finalText = document.getElementById('finalText');
+const playAgainBtn = document.getElementById('playAgain');
+
+let selectedIndex = 0;
+
+// build selector
+function buildSelector(){
+  charsDiv.innerHTML = '';
+  CHAR_NAMES.forEach((n,i)=>{
+    const lbl = document.createElement('label');
+    lbl.textContent = n;
+    lbl.dataset.i = i;
+    if(i===selectedIndex) lbl.classList.add('selected');
+    lbl.onclick = ()=>{ document.querySelectorAll('#chars label').forEach(x=>x.classList.remove('selected')); lbl.classList.add('selected'); selectedIndex = i; };
+    charsDiv.appendChild(lbl);
+  });
+}
+buildSelector();
+
+// --- Three.js init ---
+let scene, camera, renderer;
+let player, groundGroup;
+let obstacles = [], coins = [];
+const LANES = 3;
+let laneX = [];
+let running=false, gameOver=false;
+let score=0, coinsCount=0, speedMult=1, spawnTimer=0;
+
+function initThree(){
+  scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x071426, 0.01);
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 2000);
+  camera.position.set(0,6,18);
+  camera.lookAt(0,2,0);
+
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  canvasWrap.innerHTML = ''; canvasWrap.appendChild(renderer.domElement);
+
+  const hemi = new THREE.HemisphereLight(0xbfefff, 0x202020, 0.9); scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.6); dir.position.set(5,10,5); scene.add(dir);
+
+  // ground strips
+  groundGroup = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({color:0x08313a});
+  for(let i=0;i<60;i++){
+    const seg = new THREE.Mesh(new THREE.BoxGeometry(26,0.3,4), mat);
+    seg.position.set(0,0,-i*4 + 10);
+    groundGroup.add(seg);
+  }
+  scene.add(groundGroup);
+
+  const laneSpacing = 4.6;
+  laneX = [-laneSpacing, 0, laneSpacing];
+
+  window.addEventListener('resize', onResize);
+}
+
+// --- player creation ---
+function makePlayer(name){
+  const g = new THREE.Group();
+  const color = new THREE.Color().setHSL(Math.random(),0.6,0.5);
+  const bodyMat = new THREE.MeshStandardMaterial({color});
+  const headMat = new THREE.MeshStandardMaterial({color: color.clone().offsetHSL(0.1,0.05,0.05)});
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.2,1.6,0.6), bodyMat); body.position.y = 1.2;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.9,0.9,0.7), headMat); head.position.y = 2.3;
+  const legL = new THREE.Mesh(new THREE.BoxGeometry(0.35,0.9,0.35), bodyMat); legL.position.set(-0.3,0.45,0);
+  const legR = legL.clone(); legR.position.x = 0.3;
+  g.add(body, head, legL, legR);
+  // label
+  const cnv = document.createElement('canvas'); cnv.width = 256; cnv.height = 64;
+  const ctx = cnv.getContext('2d'); ctx.font='26px sans-serif'; ctx.fillStyle='#fff'; ctx.textAlign='center'; ctx.fillText(name,128,44);
+  const tex = new THREE.CanvasTexture(cnv);
+  const label = new THREE.Mesh(new THREE.PlaneGeometry(2.2,0.5), new THREE.MeshBasicMaterial({map:tex,transparent:true}));
+  label.position.set(0,3.2,0); g.add(label);
+
+  g.position.set(laneX[1],0,8);
+  g.userData = {vy:0, jumping:false, lane:1};
+  return g;
+}
+
+// --- obstacle & coin factories ---
+function makeObstacle(){
+  const lane = Math.floor(Math.random()*LANES);
+  const w = 0.8 + Math.random()*1.6;
+  const h = 0.8 + Math.random()*1.6;
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w,h,1.2), new THREE.MeshStandardMaterial({color:0xff5c7a}));
+  mesh.position.set(laneX[lane], h/2, -160 - Math.random()*60);
+  mesh.userData = {lane};
+  scene.add(mesh); obstacles.push(mesh);
+}
+function makeCoin(){
+  const lane = Math.floor(Math.random()*LANES);
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,0.16,14), new THREE.MeshStandardMaterial({color:0xffd166, emissive:0xffd166}));
+  mesh.rotation.x = Math.PI/2;
+  mesh.position.set(laneX[lane], 1.8 + Math.random()*1.4, -140 - Math.random()*120);
+  mesh.userData = {lane};
+  scene.add(mesh); coins.push(mesh);
+}
+
+// --- simple AABB collision using Box3 ---
+function bbox(obj){ return new THREE.Box3().setFromObject(obj); }
+
+// --- game state & loop ---
+let lastTs = 0;
+function animate(ts){
+  requestAnimationFrame(animate);
+  if(!renderer) return;
+  const dt = Math.min(0.05, (ts - lastTs)/1000 || 0.016); lastTs = ts;
+
+  if(!running){ renderer.render(scene,camera); return; }
+  if(gameOver){ renderer.render(scene,camera); return; }
+
+  // difficulty & movement
+  score += 10 * speedMult * dt;
+  if(score > 0 && Math.floor(score) % 1500 === 0) speedMult += 0.02;
+  speedMult += 0.00003 * score * dt;
+
+  groundGroup.children.forEach(seg=>{
+    seg.position.z += 8 * speedMult * dt;
+    if(seg.position.z > 20) seg.position.z -= 60*4;
+  });
+
+  spawnTimer -= dt * 1000 * speedMult;
+  if(spawnTimer <= 0){
+    if(Math.random() < 0.6) makeObstacle();
+    if(Math.random() < 0.65) makeCoin();
+    spawnTimer = 600 - Math.min(300, Math.floor(score*0.02));
+    if(spawnTimer < 120) spawnTimer = 120;
+  }
+
+  // move objects
+  const moveZ = 85 * speedMult * dt;
+  for(let i=obstacles.length-1;i>=0;i--){
+    const o = obstacles[i]; o.position.z += moveZ;
+    if(o.position.z > 25){ scene.remove(o); obstacles.splice(i,1); }
+  }
+  for(let i=coins.length-1;i>=0;i--){
+    const c = coins[i]; c.position.z += moveZ; c.rotation.y += 0.25;
+    if(c.position.z > 25){ scene.remove(c); coins.splice(i,1); }
+  }
+
+  // player physics
+  if(player){
+    const pd = player.userData;
+    if(pd.jumping){
+      pd.vy -= 28 * dt; player.position.y += pd.vy * dt;
+      if(player.position.y <= 0){ player.position.y = 0; pd.jumping=false; pd.vy=0; }
+    }
+    // smooth lane transition
+    const tx = laneX[pd.lane];
+    player.position.x += (tx - player.position.x) * Math.min(0.2, 8*dt);
+  }
+
+  // collision checks
+  const pBox = bbox(player);
+  // obstacles
+  for(let i=obstacles.length-1;i>=0;i--){
+    const o = obstacles[i];
+    if(pBox.intersectsBox(bbox(o))){ gameOver=true; running=false; showGameOver(); break; }
+  }
+  // coins
+  for(let i=coins.length-1;i>=0;i--){
+    const c = coins[i];
+    if(pBox.intersectsBox(bbox(c))){
+      coinsCount++; scene.remove(c); coins.splice(i,1);
+      score += 25;
+    }
+  }
+
+  // update HUD
+  scoreEl.textContent = Math.floor(score);
+  coinsEl.textContent = coinsCount;
+  speedEl.textContent = speedMult.toFixed(2) + 'x';
+
+  renderer.render(scene,camera);
+}
+
+// --- controls ---
+function laneChange(dir){
+  if(!player || gameOver) return;
+  const pd = player.userData;
+  const nl = pd.lane + dir; if(nl < 0 || nl >= LANES) return; pd.lane = nl;
+}
+function jump(){
+  if(!player || gameOver) return;
+  const pd = player.userData; if(pd.jumping) return;
+  pd.jumping = true; pd.vy = 9 + Math.random()*2; player.position.y = 0.01;
+}
+window.addEventListener('keydown', e=>{
+  if(e.key === 'ArrowLeft' || e.key === 'a') laneChange(-1);
+  if(e.key === 'ArrowRight' || e.key === 'd') laneChange(1);
+  if(e.key === 'ArrowUp' || e.code === 'Space' || e.key === 'w') jump();
+  if(e.key.toLowerCase()==='r' && gameOver) start(); // quick restart
+});
+
+// touch controls
+let touchStart = null;
+function attachTouch(){
+  const c = renderer.domElement;
+  c.addEventListener('touchstart', e=>{ const t=e.touches[0]; touchStart={x:t.clientX,y:t.clientY,time:Date.now()}; }, {passive:true});
+  c.addEventListener('touchend', e=>{ if(!touchStart) return; const t=e.changedTouches[0]; const dx=t.clientX-touchStart.x, dy=t.clientY-touchStart.y; if(Math.abs(dx)>Math.abs(dy)){ if(dx<-30) laneChange(-1); else if(dx>30) laneChange(1); } else { if(dy<-30) jump(); } touchStart=null; }, {passive:true});
+  // tap left/right halves to lane change
+  c.addEventListener('click', e=>{ const w=c.clientWidth; if(e.clientX < w/2) laneChange(-1); else laneChange(1); });
+}
+
+// --- game flow ---
+function start(){
+  // init three if not yet
+  if(!renderer) initThree();
+  // reset
+  obstacles.forEach(o=>scene.remove(o)); obstacles=[]; coins.forEach(c=>scene.remove(c)); coins=[];
+  score = 0; coinsCount = 0; speedMult = 1; spawnTimer=0; gameOver=false; running=true;
+  // create player
+  if(player){ scene.remove(player); player=null; }
+  player = makePlayer(CHAR_NAMES[selectedIndex]);
+  scene.add(player);
+  gameOverDiv.style.display = 'none';
+  lastTs = performance.now();
+  attachTouch();
+}
+startBtn.addEventListener('click', ()=>{ start(); });
+playAgainBtn.addEventListener('click', ()=>{ start(); });
+resetBtn.addEventListener('click', ()=>{ location.reload(); });
+
+// show game over
+function showGameOver(){
+  finalText.textContent = `Score: ${Math.floor(score)} • Coins: ${coinsCount}`;
+  gameOverDiv.style.display = 'block';
+}
+
+// initial bootstrap
+initThree();
+animate(performance.now());
+
+// expose small helpers to console (optional)
+window._makeCoin = makeCoin; window._makeObstacle = makeObstacle;
+
+</script>
+</body>
+</html>
